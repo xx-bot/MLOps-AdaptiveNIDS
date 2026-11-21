@@ -43,6 +43,7 @@ htmlcov/
 /mlruns/
 /mlartifacts/
 /artifacts/
+/runtime/
 
 # Captures are local; retain the committed example logs
 /zeek_logs/*/

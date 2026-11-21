@@ -1,0 +1,8 @@
+# Same versions as training; no DVC, Zeek, or notebook dependencies in the image.
+-c requirements.txt
+mlflow
+xgboost
+pandas
+numpy
+fastapi
+uvicorn

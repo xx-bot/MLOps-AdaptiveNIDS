@@ -5,6 +5,7 @@ from pandas.testing import assert_frame_equal
 
 from ids_model import IDSModel
 from train import Frequency_encoder
+from pipeline_utils import attack_probabilities
 
 
 @pytest.mark.parametrize("dtype", ["object", "string", "category"])
@@ -35,6 +36,49 @@ def test_numeric_only_input_keeps_values_and_columns():
     data = pd.DataFrame({"dur": [0.0, 1.5], "sbytes": [0, 80]})
 
     assert_frame_equal(Frequency_encoder().fit_transform(data), data)
+
+
+def test_original_saved_wrapper_uses_its_encoder_and_native_probabilities():
+    frame = pd.DataFrame({"proto": ["tcp", "unknown"], "dur": [1., 2.]})
+    original = frame.copy(deep=True)
+    expected = pd.DataFrame({"dur": [1., 2.], "proto_freq": [.75, 0.]})
+
+    class LegacyClassifier:
+        # Select the Attack column by class identity, not a guessed position.
+        classes_ = np.array([1, 0])
+
+        def predict_proba(self, features):
+            assert_frame_equal(features, expected)
+            return np.array([[.9, .1], [.3, .7]])
+
+    class LegacyIDSModel:
+        model = LegacyClassifier()
+
+        def _encode(self, features):
+            out = features.copy()
+            out["proto_freq"] = out.proto.map({"tcp": .75}).fillna(0)
+            return out.drop(columns="proto")[["dur", "proto_freq"]]
+
+    class LoadedModel:
+        def unwrap_python_model(self):
+            return LegacyIDSModel()
+
+    np.testing.assert_allclose(attack_probabilities(LoadedModel(), frame), [.9, .3])
+    assert_frame_equal(frame, original)
+
+
+@pytest.mark.parametrize("result", [[.2], [float("nan"), .1], [1.1, .1], [[.2, .8], [.3, .7]]])
+def test_invalid_wrapper_probabilities_are_rejected(result):
+    class Wrapper:
+        def predict_proba(self, features):
+            return result
+
+    class LoadedModel:
+        def unwrap_python_model(self):
+            return Wrapper()
+
+    with pytest.raises(ValueError):
+        attack_probabilities(LoadedModel(), pd.DataFrame({"dur": [1., 2.]}))
 
 
 def test_serving_encoding_matches_training_and_preserves_feature_order():

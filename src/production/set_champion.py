@@ -27,7 +27,8 @@ def score(model, X, y):
 def verdict(res, gate):
     gain = res["challenger"][gate["metric"]] - res["champion"][gate["metric"]]
     guard = res["challenger"][gate["guard_metric"]] - res["champion"][gate["guard_metric"]]
-    passed = gain >= gate["min_gain"] and guard >= -gate["max_guard_drop"]
+    # Decimal policy boundaries can acquire tiny binary floating-point errors.
+    passed = gain + 1e-12 >= gate["min_gain"] and guard + 1e-12 >= -gate["max_guard_drop"]
     print(f"{gate['metric']} gain {gain:+.4f} (need >= {gate['min_gain']}), "
           f"{gate['guard_metric']} change {guard:+.4f} (need >= -{gate['max_guard_drop']}) -> "
           f"{'PASS' if passed else 'FAIL'}")

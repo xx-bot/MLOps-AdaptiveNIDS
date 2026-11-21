@@ -12,10 +12,12 @@ datasets and exported models, and MLflow records experiments and model versions.
 - GitHub Actions unit tests and a training pipeline that registers passing
   candidates in Staging with the `challenger` alias.
 - Manual Production promotion, model export, and inference verification.
+- Live prediction, verified-label ingestion, configurable scheduled/drift readiness,
+  and automatic challenger comparison and application model reload via `run.py`.
 
-Scheduled retraining, drift detection, and ground-truth labeling remain planned
-extensions. Automatically assigned labels on live logs require human verification
-before those records can support model evaluation.
+The live runner requires independently verified labels; predictions do not supply
+ground truth. Drift is monitored by default and needs calibration before enabling
+it as a training trigger. See the [live runtime guide](docs/live-runtime.md).
 
 ## Quick start
 
@@ -34,6 +36,62 @@ Zeek, or a running MLflow service. See [testing details](tests/README.md).
 For training and registry operations, install `requirements-automation.txt` instead.
 `requirements.txt` contains the full pinned environment for exploration and
 notebooks; the smaller profiles use its versions as constraints.
+
+## Run the system with Docker Compose
+
+Prerequisites: Docker Engine with the Compose plugin, a local `.env` containing
+the SeaweedFS credentials, and the exported model in `models/production/`.
+For a new checkout, copy `.env.example` to `.env`, set `S3_SECRET_KEY`, start
+storage with `docker compose up -d s3`, and restore the model with
+`dvc pull models/production.dvc` using the matching local DVC credentials.
+The DVC remote must already contain the exported model.
+
+Start the complete system with one command (missing images are built automatically):
+
+```bash
+docker compose up -d
+```
+
+| Service | Role | Local address |
+|---|---|---|
+| `api-service` | MLflow REST inference; downloads the registered model through HTTP. | `http://127.0.0.1:8000` |
+| `mlflow-server` | Tracking UI, registry, SQLite metadata, and proxied model artifacts. | `http://127.0.0.1:5001` |
+| `model-init` | Imports the exported Production model on first startup; then exits successfully. | Internal only |
+| `s3` | Existing SeaweedFS DVC storage. | `http://127.0.0.1:8333` |
+
+The custom `nids-network` uses the bridge driver. Containers reach MLflow at
+`http://mlflow-server:5000`; host port 5001 is for browser access. Named volumes
+`mlflow-db`, `mlflow-artifacts`, and `s3-data` retain their data across container
+replacement. `depends_on` waits for a healthy tracking server and successful
+model import before starting inference.
+
+The Compose registry is a separate deployment store, seeded from the existing
+export without retraining. It does not mount the host `mlflow.db`, whose artifact
+paths refer to the host filesystem. Existing aliases in the Compose registry are
+preserved on subsequent startup. The API has no host-model bind mount: model
+metadata and artifacts come from MLflow over the container network.
+
+Verify container status, communication, and predictions:
+
+```bash
+docker compose ps
+docker compose exec -T api-service python -m serving.verify
+curl --fail-with-body http://127.0.0.1:8000/invocations \
+  -H 'Content-Type: application/json' \
+  --data-binary @examples/inference-request.json
+```
+
+The verification prints `DNS PASS`, `TRACKING HTTP PASS`, `MODEL DOWNLOAD PASS`,
+and `INFERENCE PASS`. It compares REST predictions against the same registered
+model. Save screenshots of `docker compose ps` and this verification command for
+the technical report. `docker compose ps -a` also shows `model-init` with
+`Exited (0)`, which is expected for the completed import.
+
+Stop the stack with `docker compose down`; named volumes are retained. Avoid
+`docker compose down -v` when retaining metadata, models, and DVC data. After
+changing serving code or dependencies, use `docker compose up -d --build`.
+Host ports and the initial model directory can be changed via the `NIDS_*`
+settings documented in `.env.example`.
 
 ## Pipeline
 
@@ -74,11 +132,13 @@ runner with access to the DVC remote and persistent MLflow storage.
 
 Training settings live in [params.yaml](params.yaml), pipeline stages in
 [dvc.yaml](dvc.yaml), and local S3 storage in
-[docker-compose.yml](docker-compose.yml). Local datasets, captures, reports,
+[docker-compose.yaml](docker-compose.yaml). Local datasets, captures, reports,
 credentials, and MLflow storage are excluded from Git.
 
 ## Documentation
 
+- [Live runtime guide](docs/live-runtime.md): one-command capture/inference,
+  verified labels, short live demo mode, trigger policies, and recovery.
 - [Operations guide](docs/operations.md): setup, DVC, simulation, live capture,
   configuration, Actions runner setup, and model registry commands.
 - [Testing guide](tests/README.md): test coverage and local execution.

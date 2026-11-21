@@ -36,3 +36,28 @@ train:
       recall: 0.95
       f1: 0.95
       pr_auc: 0.95
+
+# Live runner starting values, to calibrate on representative labeled traffic.
+# Existing train.validation/train.promote settings still govern the Actions flow.
+runtime:
+  state_dir: runtime/live
+  labels_csv: runtime/verified_labels.csv
+  poll_seconds: 2
+  interval_seconds: 604800         # weekly eligibility check, not a label-count requirement
+  cooldown_seconds: 86400          # at most one attempt per day, including failures
+  min_new_labeled: 10000           # unique verified flows, never model predictions
+  min_train_per_class: 100
+  min_eval_per_class: 100
+  lookback_days: 14
+  max_train_rows: 100000
+  replay_fraction: 0.2             # bounded replay of older reviewed training flows
+  alert_probability: 0.9
+  auto_promote: true
+  min_recall_gain: 0.0005          # 0.05 percentage points; ties retain the champion
+  max_f1_drop: 0.01                # preserve the existing 1 percentage point F1 tolerance
+  drift:
+    trigger_enabled: false       # monitor until calibrated on normal live traffic
+    window_rows: 1000            # consecutive, non-overlapping windows
+    psi_threshold: 0.2           # heuristic, not a universal threshold
+    feature_fraction: 0.3
+    consecutive_windows: 3

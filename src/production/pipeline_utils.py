@@ -82,6 +82,37 @@ def prepare_frame(frame, data_cfg, require_both_classes=True):
     return features, labels
 
 
+def attack_probabilities(model, features):
+    """Read Attack probabilities from current and original saved IDS wrappers.
+
+    The original champion predates IDSModel.predict_proba(), but packages the
+    same frequency encoder and XGBoost classifier. Use those saved components
+    without modifying or re-registering the immutable MLflow model artifact.
+    """
+    wrapper = model.unwrap_python_model()
+    probability_method = getattr(wrapper, "predict_proba", None)
+    if callable(probability_method):
+        result = probability_method(features)
+    else:
+        encode = getattr(wrapper, "_encode", None)
+        classifier = getattr(wrapper, "model", None)
+        if not callable(encode) or not callable(getattr(classifier, "predict_proba", None)):
+            raise ValueError("Saved IDS model has no compatible probability interface")
+        classes = np.asarray(getattr(classifier, "classes_", []))
+        if classes.shape != (2,) or set(classes.tolist()) != {0, 1}:
+            raise ValueError("Saved classifier must identify Normal=0 and Attack=1 classes")
+        probabilities = np.asarray(classifier.predict_proba(encode(features)))
+        if probabilities.shape != (len(features), 2):
+            raise ValueError("Saved classifier returned an invalid probability matrix")
+        result = probabilities[:, int(np.flatnonzero(classes == 1)[0])]
+    result = np.asarray(result, dtype=float)
+    if result.shape != (len(features),):
+        raise ValueError("Attack probability count differs from the number of input flows")
+    if not np.isfinite(result).all() or ((result < 0) | (result > 1)).any():
+        raise ValueError("Model produced invalid attack probabilities")
+    return result
+
+
 def row_hashes(frame, target):
     # Include timestamps for flow identity, exclude the label. Normalize numeric
     # dtypes so inference of int vs float in different CSV chunks cannot hide overlap.

@@ -1,0 +1,10 @@
+# Only serving code and dependency manifests enter the image build context.
+**
+!Dockerfile
+!requirements.txt
+!requirements-serving.txt
+!src
+!src/serving
+!src/serving/**
+!examples
+!examples/inference-request.json

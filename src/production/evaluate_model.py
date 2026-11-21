@@ -6,13 +6,12 @@ import sys
 from pathlib import Path
 
 import mlflow
-import numpy as np
 from sklearn.metrics import (accuracy_score, average_precision_score, f1_score,
                              precision_score, recall_score, roc_auc_score)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config import resolve_tracking_uri
-from pipeline_utils import (fingerprint, load_evaluation_frame, load_pipeline_config,
+from pipeline_utils import (attack_probabilities, fingerprint, load_evaluation_frame, load_pipeline_config,
                             metric_gate, prepare_frame, read_json, verify_candidate,
                             verify_manifest, write_json)
 
@@ -31,9 +30,7 @@ def evaluate(manifest, cfg):
     verify_candidate(client, manifest)
     model = mlflow.pyfunc.load_model(manifest["model_uri"])
     predicted = model.predict(features)
-    probabilities = model.unwrap_python_model().predict_proba(features)
-    if not np.isfinite(probabilities).all() or np.any((probabilities < 0) | (probabilities > 1)):
-        raise ValueError("Model produced invalid probabilities")
+    probabilities = attack_probabilities(model, features)
     metrics = {
         "recall": float(recall_score(labels, predicted, zero_division=0)),
         "f1": float(f1_score(labels, predicted, zero_division=0)),
