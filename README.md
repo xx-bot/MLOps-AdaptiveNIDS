@@ -37,61 +37,109 @@ For training and registry operations, install `requirements-automation.txt` inst
 `requirements.txt` contains the full pinned environment for exploration and
 notebooks; the smaller profiles use its versions as constraints.
 
-## Run the system with Docker Compose
+## Model serving and horizontal scaling (LK 11)
 
-Prerequisites: Docker Engine with the Compose plugin, a local `.env` containing
-the SeaweedFS credentials, and the exported model in `models/production/`.
-For a new checkout, copy `.env.example` to `.env`, set `S3_SECRET_KEY`, start
-storage with `docker compose up -d s3`, and restore the model with
-`dvc pull models/production.dvc` using the matching local DVC credentials.
-The DVC remote must already contain the exported model.
+Use Python 3.11 with `requirements-serving.txt`, Docker Engine and Compose v2.
+SeaweedFS credentials belong in local `.env`; the exported Production model must
+be available in `models/production/`. On a new checkout, start storage with
+`docker compose up -d s3` and restore it with `dvc pull models/production.dvc`.
 
-Start the complete system with one command (missing images are built automatically):
+### Prepare the registry and serve locally
+
+```bash
+docker compose up -d s3 mlflow-server model-init
+source .venv/bin/activate
+export MLFLOW_TRACKING_URI=http://127.0.0.1:5001
+mlflow models serve --model-uri models:/adaptive-nids-xgb/Production \
+  --env-manager local --host 127.0.0.1 --port 5002 --workers 1
+```
+
+Run the request in another terminal:
+
+```bash
+curl --fail-with-body http://127.0.0.1:5002/invocations \
+  -H 'Content-Type: application/json' \
+  --data-binary @examples/inference-single.json
+```
+
+The supplied example returns `{"predictions": [0]}`: 0 means Normal and 1 means
+Attack. This verifies serving, not model accuracy. In Codespaces, forward ports
+5001 and 5002 for browser/client access. The recorded execution was performed locally.
+
+### Build the image using MLflow Models
+
+```bash
+export MLFLOW_TRACKING_URI=http://127.0.0.1:5001
+mlflow models build-docker --model-uri models:/adaptive-nids-xgb/Production \
+  --name adaptive-nids-model:lk11 --env-manager local
+```
+
+For an exact repeat of the recorded deployment, select `models:/adaptive-nids-xgb/1`.
+The image contains the selected model at `/opt/ml/model` and serves on internal
+port 8080. Build it before starting the full stack. A later model promotion requires
+building a new image and recreating the replicas to deploy the new weights.
+
+### Start three replicas behind one endpoint
 
 ```bash
 docker compose up -d
+docker compose ps
+curl --fail-with-body http://127.0.0.1:8000/invocations \
+  -H 'Content-Type: application/json' \
+  --data-binary @examples/inference-single.json
 ```
 
 | Service | Role | Local address |
 |---|---|---|
-| `api-service` | MLflow REST inference; downloads the registered model through HTTP. | `http://127.0.0.1:8000` |
-| `mlflow-server` | Tracking UI, registry, SQLite metadata, and proxied model artifacts. | `http://127.0.0.1:5001` |
-| `model-init` | Imports the exported Production model on first startup; then exits successfully. | Internal only |
+| `gateway` | Nginx round-robin proxy to model replicas. | `http://127.0.0.1:8000` |
+| `api-service` | Three instances of the image built by MLflow, one worker per instance. | Internal port 8080 |
+| `mlflow-server` | Tracking UI, registry, SQLite metadata, and artifact proxy. | `http://127.0.0.1:5001` |
+| `model-init` | One-time import of the exported Production model, then successful exit. | Internal only |
 | `s3` | Existing SeaweedFS DVC storage. | `http://127.0.0.1:8333` |
 
-The custom `nids-network` uses the bridge driver. Containers reach MLflow at
-`http://mlflow-server:5000`; host port 5001 is for browser access. Named volumes
-`mlflow-db`, `mlflow-artifacts`, and `s3-data` retain their data across container
-replacement. `depends_on` waits for a healthy tracking server and successful
-model import before starting inference.
+The Compose registry is a separate deployment store seeded from the existing
+Production export. Its SQLite metadata and artifacts persist in named volumes;
+repeated initialization preserves existing aliases and versions.
 
-The Compose registry is a separate deployment store, seeded from the existing
-export without retraining. It does not mount the host `mlflow.db`, whose artifact
-paths refer to the host filesystem. Existing aliases in the Compose registry are
-preserved on subsequent startup. The API has no host-model bind mount: model
-metadata and artifacts come from MLflow over the container network.
+`docker-compose.yaml` sets `deploy.replicas: 3`. Replicas do not publish the same
+host port: only the gateway owns port 8000. The custom bridge `nids-network`
+provides service discovery. Nginx refreshes its `api-service:8080` upstream pool
+through Docker DNS as containers are added or removed. Response header
+`X-NIDS-Upstream` identifies the actual backend that handled each request.
+`depends_on` and healthchecks order registry initialization, API readiness, and proxy startup.
 
-Verify container status, communication, and predictions:
+Named volumes `mlflow-db`, `mlflow-artifacts`, and `s3-data` retain metadata, models,
+and DVC objects across container replacement. Model weights are baked into the
+inference image, without a host-model mount or a database volume on the replicas.
+
+### Change replica count dynamically
+
+Increase to four without restarting the registry or gateway:
 
 ```bash
-docker compose ps
-docker compose exec -T api-service python -m serving.verify
-curl --fail-with-body http://127.0.0.1:8000/invocations \
-  -H 'Content-Type: application/json' \
-  --data-binary @examples/inference-request.json
+docker compose up -d --no-deps --scale api-service=4 --wait --wait-timeout 90 api-service
+python3 scripts/verify_scaling.py --replicas 4 --output reports/lk11/scaling-4.json
 ```
 
-The verification prints `DNS PASS`, `TRACKING HTTP PASS`, `MODEL DOWNLOAD PASS`,
-and `INFERENCE PASS`. It compares REST predictions against the same registered
-model. Save screenshots of `docker compose ps` and this verification command for
-the technical report. `docker compose ps -a` also shows `model-init` with
-`Exited (0)`, which is expected for the completed import.
+Restore the three-replica demonstration:
 
-Stop the stack with `docker compose down`; named volumes are retained. Avoid
-`docker compose down -v` when retaining metadata, models, and DVC data. After
-changing serving code or dependencies, use `docker compose up -d --build`.
-Host ports and the initial model directory can be changed via the `NIDS_*`
-settings documented in `.env.example`.
+```bash
+docker compose up -d --no-deps --scale api-service=3 --wait --wait-timeout 90 api-service
+python3 scripts/verify_scaling.py --replicas 3 --output reports/lk11/scaling-3.json
+```
+
+The scaling command waits for every replica to become healthy. The script sends
+120 requests with concurrency 6, checks predictions directly on each replica,
+and confirms measured gateway traffic reaches every replica. It records request
+counts, response times, and the actual image ID. This is a functional workload
+simulation, not a production capacity guarantee.
+
+The `--scale` override controls that operation. A later plain `docker compose up -d`
+reapplies the default count of three; change `deploy.replicas` to change the default.
+`model-init` showing `Exited (0)` is expected. `docker compose down` retains named
+volumes; `down -v` removes them. Ports and image tags use the `NIDS_*` settings in
+`.env.example`. To change supporting-service code, rebuild its Dockerfile image;
+the inference model image is built separately with the MLflow command above.
 
 ## Pipeline
 
