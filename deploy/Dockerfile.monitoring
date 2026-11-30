@@ -1,0 +1,5 @@
+FROM adaptive-nids-model:lk11
+RUN pip install --no-cache-dir prometheus-client==0.22.1
+COPY src/serving/monitored_server.py /app/serving/monitored_server.py
+ENV PYTHONPATH=/app PYTHONUNBUFFERED=1 OMP_NUM_THREADS=2
+ENTRYPOINT ["python", "-m", "uvicorn", "serving.monitored_server:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]

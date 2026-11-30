@@ -58,9 +58,11 @@ services:
     restart: "no"
 
   api-service:
-    # Build this image first with `mlflow models build-docker`; model is baked in.
-    image: ${NIDS_MODEL_IMAGE:-adaptive-nids-model:lk11}
-    pull_policy: never
+    # Instrument the LK11 image built with MLflow; the baked model is unchanged.
+    image: adaptive-nids-model:monitoring
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.monitoring
     environment:
       MLFLOW_MODELS_WORKERS: "1"
       MLFLOW_DISABLE_AGENT_HINT: "true"
@@ -99,6 +101,41 @@ services:
       retries: 20
     restart: unless-stopped
 
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=2d
+      - --storage.tsdb.retention.size=128MB
+      - --storage.tsdb.wal-segment-size=16MB
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    networks: [nids-network]
+    depends_on:
+      api-service:
+        condition: service_healthy
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./deploy/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks: [nids-network]
+    depends_on: [prometheus]
+    restart: unless-stopped
+
   s3:
     image: chrislusf/seaweedfs:4.48
     command: server -dir=/data -ip=s3 -ip.bind=0.0.0.0 -s3 -s3.port=8333 -master.volumeSizeLimitMB=1024 -volume.max=0
@@ -120,3 +157,5 @@ volumes:
   s3-data:
   mlflow-db:
   mlflow-artifacts:
+  prometheus-data:
+  grafana-data:

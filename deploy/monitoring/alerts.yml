@@ -1,0 +1,31 @@
+groups:
+  - name: nids-operational
+    rules:
+      - alert: ModelReplicaDown
+        expr: up{job="nids-model"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Model replica {{ $labels.instance }} is unreachable"
+      - alert: NoModelTargets
+        expr: absent(up{job="nids-model"})
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: No model targets discovered
+      - alert: HighInferenceLatency
+        expr: histogram_quantile(0.95, sum by (le) (rate(nids_request_seconds_bucket[2m]))) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Inference HTTP p95 exceeds initial operational threshold of 500 ms
+      - alert: HighInferenceErrorRate
+        expr: sum(rate(nids_requests_total{status!="200"}[2m])) / sum(rate(nids_requests_total[2m])) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Inference error ratio exceeds initial operational threshold of 5 percent

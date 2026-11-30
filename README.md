@@ -41,7 +41,8 @@ notebooks; the smaller profiles use its versions as constraints.
 
 Use Python 3.11 with `requirements-serving.txt`, Docker Engine and Compose v2.
 SeaweedFS credentials belong in local `.env`; the exported Production model must
-be available in `models/production/`. On a new checkout, start storage with
+be available in `models/production/`. Set `GRAFANA_ADMIN_PASSWORD` in `.env` too.
+On a new checkout, start storage with
 `docker compose up -d s3` and restore it with `dvc pull models/production.dvc`.
 
 ### Prepare the registry and serve locally
@@ -92,7 +93,7 @@ curl --fail-with-body http://127.0.0.1:8000/invocations \
 | Service | Role | Local address |
 |---|---|---|
 | `gateway` | Nginx round-robin proxy to model replicas. | `http://127.0.0.1:8000` |
-| `api-service` | Three instances of the image built by MLflow, one worker per instance. | Internal port 8080 |
+| `api-service` | Three instrumented instances of the image built by MLflow, one worker per instance. | Internal port 8080 |
 | `mlflow-server` | Tracking UI, registry, SQLite metadata, and artifact proxy. | `http://127.0.0.1:5001` |
 | `model-init` | One-time import of the exported Production model, then successful exit. | Internal only |
 | `s3` | Existing SeaweedFS DVC storage. | `http://127.0.0.1:8333` |
@@ -137,9 +138,70 @@ simulation, not a production capacity guarantee.
 The `--scale` override controls that operation. A later plain `docker compose up -d`
 reapplies the default count of three; change `deploy.replicas` to change the default.
 `model-init` showing `Exited (0)` is expected. `docker compose down` retains named
-volumes; `down -v` removes them. Ports and image tags use the `NIDS_*` settings in
+volumes; `down -v` removes them. Ports use the `NIDS_*` settings in
 `.env.example`. To change supporting-service code, rebuild its Dockerfile image;
 the inference model image is built separately with the MLflow command above.
+
+## Model observability (LK 12)
+
+After building `adaptive-nids-model:lk11` as described above, fill in
+`GRAFANA_ADMIN_PASSWORD` in local `.env`, then start the instrumented stack:
+
+```bash
+docker compose up -d --build
+docker compose ps
+```
+
+Open [Grafana](http://127.0.0.1:3000/d/adaptive-nids-observability) for the
+automatically provisioned dashboard, and [Prometheus targets](http://127.0.0.1:9090/targets)
+to check that all three `nids-model` targets are UP. Grafana allows anonymous
+Viewer access locally; editing requires the `admin` account and the password in
+`.env`. Both monitoring ports bind to loopback. Persistent named volumes store
+Grafana settings and Prometheus samples (retained for up to two days or 128 MB,
+whichever limit is reached first).
+
+`deploy/Dockerfile.monitoring` extends the genuine MLflow-built image with
+Prometheus instrumentation. It uses MLflow's scoring server and baked model at
+`/opt/ml/model`; `/ping`, `/invocations`, input validation and predictions retain
+their MLflow behavior. Each replica exposes `/metrics` internally on port 8080.
+[prometheus.yml](prometheus.yml) resolves `api-service` through Docker DNS every
+five seconds and scrapes each replica separately every five seconds. Scraping
+the gateway would mix independent counters and obscure replica health.
+
+The dashboard shows HTTP p95 latency, requests/second, model **process** CPU cores
+and resident RAM, predicted Attack probability and fraction, input flow duration,
+healthy replicas, and HTTP errors. HTTP latency includes input parsing and score
+instrumentation; `nids_inference_seconds` measures the original prediction call.
+Score instrumentation performs an additional probability calculation. Its failures
+are counted separately as `nids_score_observation_errors_total`.
+
+Run a bounded three-minute workload with two feature-only MLflow request files:
+
+```bash
+python3 scripts/generate_monitoring_load.py --duration 180 \
+  --shift-input /path/to/shifted-request.json
+```
+
+The reference input is `examples/inference-request.json`. The second input must
+have the same feature schema and no labels; use an appropriate historical sample,
+not the hidden final test set. The script submits traffic at 2, 6, and 3 requests
+per second, switches profiles, and records statuses, replica distribution and
+predictions in ignored `reports/lk12/workload.json`. Watch Grafana during the run.
+Dynamic scaling still uses `docker compose up -d --no-deps --scale api-service=4
+--wait api-service`; DNS discovers the new replica. The dashboard's expected count
+of three is the coursework default and should be adjusted for another target count.
+
+[Alert rules](deploy/monitoring/alerts.yml) flag unreachable replicas, missing
+targets, HTTP p95 above 500 ms, or HTTP error ratio above 5%. These are initial
+operational limits, separate from the 0.95 Recall/F1/PR-AUC registry gate.
+Rules are evaluated by Prometheus; external alert delivery is not configured.
+
+Changing probabilities, predicted classes, or feature distributions is a signal
+to investigate possible drift, not a measured loss of accuracy. Confirm model
+decay using reviewed, delayed ground-truth labels and re-evaluate Recall, F1 and
+PR-AUC on a representative labeled window. Diagnose latency/resources separately;
+increasing traffic can raise CPU without reducing model quality. This dashboard
+does not automatically trigger retraining.
 
 ## Pipeline
 

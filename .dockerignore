@@ -1,6 +1,8 @@
 # Only serving code and dependency manifests enter the image build context.
 **
 !Dockerfile
+!deploy
+!deploy/Dockerfile.monitoring
 !requirements.txt
 !requirements-serving.txt
 !src
